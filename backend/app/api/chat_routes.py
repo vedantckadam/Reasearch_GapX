@@ -48,10 +48,16 @@ def chat_route(req: ChatRequest, db: Session = Depends(get_db)):
     # 3. Call NemotronClient
     client = NemotronClient()
     try:
+        chat_kwargs = {}
+        if client.provider == "openrouter" and not (
+            client.reasoning_enabled or client.reasoning_effort or client.reasoning_max_tokens
+        ):
+            chat_kwargs["reasoning"] = {"enabled": False}
         completion = client.post_chat_completion(
             messages=messages,
             temperature=0.3,
             max_tokens=600,
+            **chat_kwargs,
         )
         reply = (completion.get("content") or "").strip()
         if not reply:
@@ -84,10 +90,21 @@ def chat_route(req: ChatRequest, db: Session = Depends(get_db)):
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             detail=f"AI provider timeout: {str(te)}",
         )
-    except (RuntimeError, ConnectionError) as ce:
+    except LookupError as le:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"AI provider communication error: {str(ce)}",
+            detail=f"AI model unavailable: {str(le)}",
+        )
+    except (RuntimeError, ConnectionError) as ce:
+        msg = str(ce)
+        if "429" in msg or "rate limit" in msg.lower():
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"AI provider rate limit exceeded: {msg}",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI provider communication error: {msg}",
         )
     except Exception as e:
         logger.error(f"Unexpected chat endpoint error: {e}", exc_info=True)

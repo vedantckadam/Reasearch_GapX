@@ -4,13 +4,16 @@ from app.services.rag_chunking import RAGChunk
 
 def build_evidence_packet(candidate: GapCandidate, retrieved_chunks: List[Tuple[RAGChunk, float]]) -> Dict[str, Any]:
     """
-    Constructs a structured evidence packet to be sent to Nemotron.
+    Constructs a bounded, structured evidence packet to be sent to Nemotron.
     """
     structured_evidence = []
-    for ev in candidate.evidence_references:
+    for ev in candidate.evidence_references[:8]:
+        ev_text = ev.evidence_text
+        if isinstance(ev_text, str) and len(ev_text) > 350:
+            ev_text = ev_text[:350] + "..."
         structured_evidence.append({
             "type": ev.evidence_type,
-            "text": ev.evidence_text,
+            "text": ev_text,
             "year": ev.year,
             "paper_id": ev.paper_id,
             "metadata": ev.evidence_metadata
@@ -19,11 +22,14 @@ def build_evidence_packet(candidate: GapCandidate, retrieved_chunks: List[Tuple[
     chunks = []
     source_metadata = []
     
-    for chunk, sim in retrieved_chunks:
+    for chunk, sim in retrieved_chunks[:5]:
+        chunk_text = chunk.text
+        if isinstance(chunk_text, str) and len(chunk_text) > 600:
+            chunk_text = chunk_text[:600] + "..."
         chunks.append({
             "chunk_id": chunk.chunk_id,
-            "text": chunk.text,
-            "similarity": sim
+            "text": chunk_text,
+            "similarity": round(float(sim), 4) if sim is not None else sim
         })
         source_metadata.append({
             "chunk_id": chunk.chunk_id,

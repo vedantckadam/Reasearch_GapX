@@ -45,3 +45,25 @@ def test_get_status():
     response = client.get("/api/analysis/test-id-123/status")
     assert response.status_code == 200
     assert response.json()["status"] == "QUEUED"
+
+def test_upload_non_pdf_returns_400():
+    response = client.post("/api/upload", files={"file": ("notes.txt", b"hello", "text/plain")})
+    assert response.status_code == 400
+    assert "Only PDF files" in response.json()["detail"]
+
+def test_upload_corrupt_pdf_returns_400():
+    response = client.post("/api/upload", files={"file": ("bad.pdf", b"not a valid pdf", "application/pdf")})
+    assert response.status_code == 400
+
+def test_cors_preflight_allows_local_origins():
+    for origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+        response = client.options(
+            "/api/upload",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers.get("access-control-allow-origin") == origin

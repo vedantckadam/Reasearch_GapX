@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { usePathname } from "next/navigation";
-import { fetchAPI } from "@/lib/api";
+import { fetchAPI, APIError } from "@/lib/api";
 import { generateMessageId, getCurrentTimestamp } from "@/lib/chat-utils";
 
 interface ChatMessage {
@@ -181,6 +181,7 @@ export default function FloatingChatbot() {
 
       const res = await fetchAPI<ChatResponse>("/api/chat", {
         method: "POST",
+        timeoutMs: 120_000,
         body: JSON.stringify({
           message: textToSend,
           history: historyPayload,
@@ -198,26 +199,36 @@ export default function FloatingChatbot() {
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: unknown) {
+      const apiErr = err instanceof APIError ? err : null;
       const rawMsg = err instanceof Error ? err.message : String(err);
-      let detailMsg = rawMsg;
-      try {
-        const parsed = JSON.parse(rawMsg);
-        if (parsed.detail) {
-          detailMsg = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
-        }
-      } catch {}
+      const detailMsg = apiErr?.detail || rawMsg;
 
-      if (rawMsg.includes("503") || detailMsg.includes("not configured") || detailMsg.includes("OPENROUTER_API_KEY")) {
+      if (apiErr?.kind === "network") {
+        setErrorMessage(rawMsg);
+      } else if (
+        apiErr?.status === 503 ||
+        detailMsg.includes("not configured") ||
+        detailMsg.includes("OPENROUTER_API_KEY")
+      ) {
         setErrorMessage(
           "AI Service Unconfigured: Set OPENROUTER_API_KEY in backend/.env to chat with Nemotron."
         );
-      } else if (rawMsg.includes("504") || detailMsg.includes("timed out") || detailMsg.includes("timeout")) {
+      } else if (
+        apiErr?.status === 504 ||
+        apiErr?.kind === "timeout" ||
+        detailMsg.toLowerCase().includes("timed out") ||
+        detailMsg.toLowerCase().includes("timeout")
+      ) {
         setErrorMessage(
           "The AI provider timed out. OpenRouter may be busy; please retry your question."
         );
-      } else if (detailMsg.includes("authentication failed")) {
+      } else if (apiErr?.status === 429 || detailMsg.includes("429") || detailMsg.toLowerCase().includes("rate limit")) {
         setErrorMessage(
-          "AI Provider Error: Authentication failed. Please verify your OPENROUTER_API_KEY."
+          "AI provider rate limit exceeded (HTTP 429). Please wait a moment and try again."
+        );
+      } else if (detailMsg.toLowerCase().includes("authentication failed")) {
+        setErrorMessage(
+          "AI Provider Error: Authentication failed. Please verify your OPENROUTER_API_KEY in backend/.env."
         );
       } else {
         setErrorMessage(detailMsg || "Failed to communicate with AI Assistant.");

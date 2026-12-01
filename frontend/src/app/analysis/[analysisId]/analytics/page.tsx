@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import { fetchAPI } from "@/lib/api";
+import { fetchAPI, APIError } from "@/lib/api";
 
 type Topic = {
   topic_idx: number;
@@ -21,6 +21,7 @@ export default function AnalyticsPage() {
   const [data, setData] = useState<TopicResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notFoundError, setNotFoundError] = useState(false);
 
   useEffect(() => {
     async function loadData() {
@@ -28,6 +29,9 @@ export default function AnalyticsPage() {
         const result = await fetchAPI<TopicResponse>(`/api/analysis/${analysisId}/topics`);
         setData(result);
       } catch (err: unknown) {
+        if (err instanceof APIError && err.status === 404) {
+          setNotFoundError(true);
+        }
         if (err instanceof Error) {
           setError(err.message || "Failed to load topic analytics");
         } else {
@@ -50,7 +54,7 @@ export default function AnalyticsPage() {
   }
 
   if (error) {
-    if (error.includes("Topic analysis not found") || error.includes("404")) {
+    if (notFoundError || error.includes("Topic analysis not found") || error.includes("404")) {
       return (
         <div className="p-12 flex flex-col items-center justify-center text-center">
           <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" className="text-slate-300 mb-4"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>

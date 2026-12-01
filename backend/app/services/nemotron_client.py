@@ -24,6 +24,18 @@ REQUIRED_EXPLANATION_FIELDS = [
     "suggested_direction",
 ]
 
+# OpenRouter models known not to support response_format: {"type": "json_object"}
+_NO_RESPONSE_FORMAT_MODELS = {
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+}
+
+
+class TruncatedResponseError(ValueError):
+    """Raised when the LLM stops due to output token limit (finish_reason='length')."""
+    pass
+
 class NemotronClient:
     """
     Unified LLM Client supporting both OpenRouter and direct NVIDIA API endpoints.
@@ -62,19 +74,19 @@ class NemotronClient:
             self.base_url = (base_url or os.getenv("NVIDIA_NEMOTRON_BASE_URL", "https://integrate.api.nvidia.com/v1")).rstrip("/")
             self.model = model or os.getenv("NVIDIA_NEMOTRON_MODEL", "nvidia/nemotron-4-340b-instruct")
 
-        # Configurable request timeout (defaults to 60s)
-        env_timeout = os.getenv("LLM_TIMEOUT") or os.getenv("OPENROUTER_TIMEOUT") or "60"
+        # Configurable request timeout (defaults to 45s read, 10s connect)
+        env_timeout = os.getenv("LLM_TIMEOUT") or os.getenv("OPENROUTER_TIMEOUT") or "45"
         try:
-            self.timeout = int(timeout if timeout is not None else env_timeout)
+            self.timeout = max(5, int(timeout if timeout is not None else env_timeout))
         except (ValueError, TypeError):
-            self.timeout = 60
+            self.timeout = 45
 
-        # Configurable output max tokens (defaults to 2500 to prevent truncated JSON)
-        env_max_tokens = os.getenv("LLM_MAX_TOKENS") or os.getenv("OPENROUTER_MAX_TOKENS") or "2500"
+        # Configurable output max tokens (defaults to 4096 so reasoning models have headroom)
+        env_max_tokens = os.getenv("LLM_MAX_TOKENS") or os.getenv("OPENROUTER_MAX_TOKENS") or "4096"
         try:
             self.max_tokens = int(env_max_tokens)
         except (ValueError, TypeError):
-            self.max_tokens = 2500
+            self.max_tokens = 4096
 
         # Optional OpenRouter reasoning parameters
         self.reasoning_enabled = os.getenv("OPENROUTER_REASONING_ENABLED", "").lower() in ("true", "1", "yes")
@@ -115,6 +127,7 @@ class NemotronClient:
         max_tokens: Optional[int] = None,
         extra_headers: Optional[Dict[str, str]] = None,
         response_format: Optional[Dict[str, Any]] = None,
+        reasoning: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Executes a POST request to /chat/completions with structured error handling.
@@ -152,7 +165,9 @@ class NemotronClient:
         # Optional reasoning configuration for OpenRouter
         if self.provider == "openrouter":
             reasoning_config: Dict[str, Any] = {}
-            if self.reasoning_effort:
+            if reasoning is not None:
+                reasoning_config = dict(reasoning)
+            elif self.reasoning_effort:
                 reasoning_config["effort"] = self.reasoning_effort
             elif self.reasoning_max_tokens:
                 try:
@@ -165,12 +180,13 @@ class NemotronClient:
             if reasoning_config:
                 payload["reasoning"] = reasoning_config
 
+        connect_timeout = min(10, self.timeout)
         try:
             response = requests.post(
                 url,
                 json=payload,
                 headers=headers,
-                timeout=self.timeout,
+                timeout=(connect_timeout, self.timeout),
             )
         except requests.exceptions.Timeout:
             raise TimeoutError(f"Request to {self.provider} ({self.model}) timed out after {self.timeout}s.")
@@ -265,6 +281,11 @@ class NemotronClient:
         - Validates all REQUIRED_EXPLANATION_FIELDS and asserts their string type.
         - Retains safe diagnostic metadata without exposing raw sensitive responses.
         """
+        if finish_reason == "length":
+            raise TruncatedResponseError(
+                f"LLM response was truncated due to output token limit (finish_reason='length', length={len(content or '')} chars, model='{model or self.model}')."
+            )
+
         if not content or not content.strip():
             diag = f"finish_reason='{finish_reason}', model='{model or self.model}'" if finish_reason else f"model='{model or self.model}'"
             raise ValueError(f"LLM returned empty message content ({diag}).")
@@ -363,6 +384,36 @@ class NemotronClient:
 
         return parsed
 
+    def _compact_evidence_packet(self, evidence_packet: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates a shorter evidence packet for a single controlled retry."""
+        compact = dict(evidence_packet)
+        if isinstance(compact.get("structured_evidence"), list):
+            compact["structured_evidence"] = compact["structured_evidence"][:5]
+        if isinstance(compact.get("retrieved_chunks"), list):
+            trimmed_chunks = []
+            for chunk in compact["retrieved_chunks"][:3]:
+                if isinstance(chunk, dict):
+                    c_copy = dict(chunk)
+                    txt = c_copy.get("text")
+                    if isinstance(txt, str) and len(txt) > 400:
+                        c_copy["text"] = txt[:400] + "..."
+                    trimmed_chunks.append(c_copy)
+                else:
+                    trimmed_chunks.append(chunk)
+            compact["retrieved_chunks"] = trimmed_chunks
+        return compact
+
+    def _explanation_request_kwargs(self) -> Dict[str, Any]:
+        """Builds provider-compatible request kwargs for structured JSON explanations."""
+        extra_payload: Dict[str, Any] = {}
+        if self.provider == "openrouter":
+            use_rf_env = os.getenv("OPENROUTER_USE_RESPONSE_FORMAT", "").lower()
+            if use_rf_env in ("true", "1", "yes") or self.model not in _NO_RESPONSE_FORMAT_MODELS:
+                extra_payload["response_format"] = {"type": "json_object"}
+            if not (self.reasoning_enabled or self.reasoning_effort or self.reasoning_max_tokens):
+                extra_payload["reasoning"] = {"enabled": False}
+        return extra_payload
+
     def generate_grounded_explanation(
         self,
         system_prompt: str,
@@ -371,21 +422,14 @@ class NemotronClient:
         """
         Generates a structured GroundedExplanation from an evidence packet.
         Preserves complete backward compatibility with existing RAG routes.
-        Uses configured max_tokens and enables response_format for structured output.
+        Checks finish_reason before parsing and performs at most one controlled retry
+        with a compacted packet if output is truncated or invalid JSON.
         """
-        prompt = (
-            f"{system_prompt}\n\n"
-            f"Evidence Packet:\n{json.dumps(evidence_packet, indent=2)}\n\n"
-            f"Please respond with valid JSON only matching the schema."
-        )
+        extra_payload = self._explanation_request_kwargs()
 
-        try:
-            extra_payload: Dict[str, Any] = {}
-            if self.provider == "openrouter":
-                extra_payload["response_format"] = {"type": "json_object"}
-
+        def _attempt(prompt_text: str) -> Dict[str, Any]:
             completion = self.post_chat_completion(
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": prompt_text}],
                 temperature=0.2,
                 max_tokens=self.max_tokens,
                 **extra_payload,
@@ -393,12 +437,35 @@ class NemotronClient:
             content = completion.get("content", "")
             finish_reason = completion.get("finish_reason")
             model_used = completion.get("model", self.model)
-
-            parsed = self._parse_json_content(
+            return self._parse_json_content(
                 content=content,
                 finish_reason=finish_reason,
                 model=model_used,
             )
+
+        primary_prompt = (
+            f"{system_prompt}\n\n"
+            f"Evidence Packet:\n{json.dumps(evidence_packet, separators=(',', ':'))}\n\n"
+            f"Please respond with valid JSON only matching the schema."
+        )
+
+        try:
+            try:
+                parsed = _attempt(primary_prompt)
+            except ValueError as first_err:
+                logger.warning(
+                    "Grounded explanation attempt 1 failed (%s); retrying once with compact prompt.",
+                    first_err,
+                )
+                compact_packet = self._compact_evidence_packet(evidence_packet)
+                retry_prompt = (
+                    f"{system_prompt}\n\n"
+                    f"IMPORTANT: Your previous response was incomplete or invalid JSON. "
+                    f"Write 1 concise sentence (<= 25 words) per field so the full JSON completes cleanly. "
+                    f"Output ONLY raw valid JSON starting with '{{' and ending with '}}'.\n\n"
+                    f"Evidence Packet:\n{json.dumps(compact_packet)}\n"
+                )
+                parsed = _attempt(retry_prompt)
 
             # Map source references back from evidence packet metadata
             source_refs: List[SourceReference] = []

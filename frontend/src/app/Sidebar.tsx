@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { API_BASE_URL } from "@/lib/api";
 
 export default function Sidebar() {
   const pathname = usePathname();
@@ -66,7 +67,7 @@ export default function Sidebar() {
               Topic Analysis
             </Link>
             <a 
-              href={`http://localhost:8000/api/analysis/${analysisId}/report/pdf`}
+              href={`${API_BASE_URL}/api/analysis/${analysisId}/report/pdf`}
               target="_blank" rel="noreferrer"
               className="flex items-center gap-3 px-3 py-2 rounded-md font-medium text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
             >

@@ -89,8 +89,15 @@ def explain_gap_route(analysis_id: str, candidate_id: str, db: Session = Depends
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"AI service authentication failed: {str(pe)}")
     except TimeoutError as te:
         raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=f"AI service timeout: {str(te)}")
+    except LookupError as le:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"AI model unavailable: {str(le)}")
     except ConnectionError as ce:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"AI service connection failed: {str(ce)}")
+    except RuntimeError as re_err:
+        msg = str(re_err)
+        if "429" in msg or "rate limit" in msg.lower():
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=f"AI provider rate limit exceeded: {msg}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Nemotron generation failed: {msg}")
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Nemotron generation failed: {str(e)}")
         

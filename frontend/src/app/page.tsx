@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { fetchAPI } from "@/lib/api";
+import { fetchAPI, APIError } from "@/lib/api";
 
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
@@ -16,7 +16,10 @@ export default function Home() {
     setError(null);
     if (e.target.files && e.target.files[0]) {
       const selectedFile = e.target.files[0];
-      if (selectedFile.type !== "application/pdf") {
+      const isPdf =
+        selectedFile.type === "application/pdf" ||
+        selectedFile.name.toLowerCase().endsWith(".pdf");
+      if (!isPdf) {
         setError("Please upload a valid PDF file.");
         return;
       }
@@ -37,6 +40,7 @@ export default function Home() {
       const uploadData = await fetchAPI<{ analysis_id: string; message: string }>("/api/upload", {
         method: "POST",
         body: formData,
+        timeoutMs: 60_000,
       });
 
       setAnalysisId(uploadData.analysis_id);
@@ -46,6 +50,7 @@ export default function Home() {
       await fetchAPI("/api/analysis/start", {
         method: "POST",
         body: JSON.stringify({ analysis_id: uploadData.analysis_id, max_papers: 10 }),
+        timeoutMs: 30_000,
       });
       
       setStatus("Processing");
@@ -63,22 +68,37 @@ export default function Home() {
   useEffect(() => {
     if (!analysisId || !status || status.startsWith("Upload") || status.startsWith("Init")) return;
 
+    let consecutiveErrors = 0;
     const interval = setInterval(async () => {
       try {
-        const data = await fetchAPI<{ status: string; message?: string }>(`/api/analysis/${analysisId}/status`);
+        const data = await fetchAPI<{ status: string; message?: string }>(
+          `/api/analysis/${analysisId}/status`,
+          { timeoutMs: 15_000 }
+        );
+        consecutiveErrors = 0;
         setStatus(data.status);
 
         if (data.status === "COMPLETED") {
           clearInterval(interval);
-          // Redirect to the analysis page (we'll build this route later)
           router.push(`/analysis/${analysisId}/gaps`);
-        } else if (data.status === "FAILED") {
+        } else if (data.status === "FAILED" || data.status.includes("FAILED")) {
           clearInterval(interval);
-          setError("Analysis failed: " + (data.message || "Unknown error"));
+          const failureReason =
+            data.status === "TOPIC_MODELING_FAILED_INSUFFICIENT_TEXT"
+              ? "Insufficient retrieved literature text for topic modeling. Try a broader seed paper or retry."
+              : data.message || `Pipeline stopped at phase ${data.status}.`;
+          setError("Analysis failed: " + failureReason);
           setStatus(null);
         }
       } catch (err) {
+        consecutiveErrors += 1;
         console.error("Polling error", err);
+        const isNotFound = err instanceof APIError && err.status === 404;
+        if (isNotFound || consecutiveErrors >= 3) {
+          clearInterval(interval);
+          setError(err instanceof Error ? err.message : "Lost connection while polling analysis status.");
+          setStatus(null);
+        }
       }
     }, 2000);
 

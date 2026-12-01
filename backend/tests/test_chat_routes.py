@@ -220,6 +220,17 @@ def test_chat_auth_error_returns_502(mock_post):
 
 @patch.dict(os.environ, {"OPENROUTER_API_KEY": "fake_key", "LLM_PROVIDER": "openrouter"})
 @patch("app.services.nemotron_client.NemotronClient.post_chat_completion")
+def test_chat_rate_limit_returns_429(mock_post):
+    mock_post.side_effect = RuntimeError("openrouter rate limit exceeded (HTTP 429). Detail: Too many requests")
+    resp = client.post("/api/chat", json={
+        "message": "Hello assistant",
+    })
+    assert resp.status_code == 429
+    assert "429" in resp.json()["detail"]
+
+
+@patch.dict(os.environ, {"OPENROUTER_API_KEY": "fake_key", "LLM_PROVIDER": "openrouter"})
+@patch("app.services.nemotron_client.NemotronClient.post_chat_completion")
 def test_chat_history_is_limited(mock_post):
     mock_post.return_value = {
         "content": "Conversation acknowledged.",

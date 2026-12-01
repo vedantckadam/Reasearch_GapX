@@ -112,11 +112,12 @@ def test_openrouter_success(mock_post):
     assert headers["X-Title"] == "ResearchGap-X"
     assert call_kwargs["json"]["model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
 
+@patch("app.services.nemotron_client.load_project_env")
 @patch.dict(os.environ, {
     "LLM_PROVIDER": "openrouter",
     "OPENROUTER_API_KEY": "fake_key",
 }, clear=True)
-def test_openrouter_default_model():
+def test_openrouter_default_model(_mock_env):
     client = NemotronClient(provider="openrouter")
     assert client.model == "nvidia/nemotron-3-ultra-550b-a55b:free"
 
@@ -494,13 +495,13 @@ def test_regression_8_provider_output_token_truncation():
     assert "finish_reason='length'" in err
     assert "truncated" in err.lower()
 
-    # Case where JSON is closed but missing fields because of length cutoff
+    # Case where JSON is closed but finish_reason='length' is checked before parsing
     partial_closed = '{"candidate_gap_statement": "Cutoff occurred"}'
     with pytest.raises(ValueError) as exc_info2:
         client._parse_json_content(partial_closed, finish_reason="length")
     err2 = str(exc_info2.value)
     assert "finish_reason='length'" in err2
-    assert "Missing required fields" in err2
+    assert "truncated" in err2.lower()
 
 
 def test_regression_9_provider_error_responses():
@@ -579,4 +580,104 @@ def test_regression_10_successful_explanation_with_source_references(mock_post):
     assert explanation.source_references[0].evidence_field == "abstract"
     assert explanation.source_references[1].paper_id == "p_beta"
     assert explanation.source_references[1].evidence_field == "conclusion"
+
+
+def test_finish_reason_length_rejected_before_parsing():
+    """Truncated output (finish_reason='length') must fail even if content contains braces."""
+    from app.services.nemotron_client import TruncatedResponseError
+    client = NemotronClient(api_key="mock_key")
+    # Even if valid JSON appears in content, finish_reason='length' must be rejected
+    with pytest.raises(TruncatedResponseError, match="finish_reason='length'"):
+        client._parse_json_content(json.dumps(VALID_EXPLANATION_DATA), finish_reason="length")
+
+
+@patch.dict(os.environ, {
+    "LLM_PROVIDER": "openrouter",
+    "OPENROUTER_API_KEY": "fake_test_key",
+    "OPENROUTER_MODEL": "nvidia/nemotron-3-ultra-550b-a55b:free",
+})
+@patch("requests.post")
+def test_generate_explanation_controlled_single_retry_on_truncation(mock_post):
+    """Attempt 1 truncated (finish_reason='length') triggers 1 compact retry that succeeds."""
+    truncated_resp = MagicMock()
+    truncated_resp.status_code = 200
+    truncated_resp.json.return_value = {
+        "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "choices": [{
+            "message": {"role": "assistant", "content": '{"candidate_gap_statement": "Truncated...'},
+            "finish_reason": "length",
+        }],
+    }
+    valid_resp = MagicMock()
+    valid_resp.status_code = 200
+    valid_resp.json.return_value = {
+        "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "choices": [{
+            "message": {"role": "assistant", "content": json.dumps(VALID_EXPLANATION_DATA)},
+            "finish_reason": "stop",
+        }],
+    }
+    mock_post.side_effect = [truncated_resp, valid_resp]
+
+    client = NemotronClient(provider="openrouter")
+    packet = {
+        "candidate_id": "cand_retry_1",
+        "structured_evidence": [{"type": "sparse_intersection", "text": f"ev {i}"} for i in range(8)],
+        "retrieved_chunks": [{"chunk_id": f"c{i}", "text": "x" * 600} for i in range(5)],
+        "source_metadata": [],
+    }
+
+    res = client.generate_grounded_explanation("Prompt", packet)
+    assert res.grounding_status == "Success"
+    assert res.candidate_gap_statement == VALID_EXPLANATION_DATA["candidate_gap_statement"]
+    assert mock_post.call_count == 2
+
+    # Verify Nemotron free payload disables reasoning, sets >=4096 max_tokens, and omits response_format
+    first_payload = mock_post.call_args_list[0].kwargs["json"]
+    assert first_payload["max_tokens"] >= 4096
+    assert first_payload["reasoning"] == {"enabled": False}
+    assert "response_format" not in first_payload
+
+
+@patch.dict(os.environ, {
+    "LLM_PROVIDER": "openrouter",
+    "OPENROUTER_API_KEY": "fake_test_key",
+    "OPENROUTER_MODEL": "nvidia/nemotron-3-ultra-550b-a55b:free",
+})
+@patch("requests.post")
+def test_generate_explanation_fails_after_single_retry_if_still_truncated(mock_post):
+    """At most 1 retry is attempted when both responses are truncated."""
+    from app.services.nemotron_client import TruncatedResponseError
+    truncated_resp = MagicMock()
+    truncated_resp.status_code = 200
+    truncated_resp.json.return_value = {
+        "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "choices": [{
+            "message": {"role": "assistant", "content": '{"candidate_gap_statement": "Still cut off'},
+            "finish_reason": "length",
+        }],
+    }
+    mock_post.return_value = truncated_resp
+
+    client = NemotronClient(provider="openrouter")
+    with pytest.raises(TruncatedResponseError, match="finish_reason='length'"):
+        client.generate_grounded_explanation("Prompt", {"candidate_id": "c_fail", "source_metadata": []})
+    assert mock_post.call_count == 2
+
+
+@patch.dict(os.environ, {
+    "LLM_PROVIDER": "openrouter",
+    "OPENROUTER_API_KEY": "fake_test_key",
+    "OPENROUTER_MODEL": "nvidia/nemotron-3.5-lightning:free",
+})
+@patch("requests.post")
+def test_generate_explanation_does_not_retry_timeout(mock_post):
+    """Timeouts must not be retried so the UI gets a fast, bounded 504."""
+    mock_post.side_effect = requests.exceptions.Timeout("Read timed out")
+
+    client = NemotronClient(provider="openrouter", timeout=45)
+    with pytest.raises(TimeoutError, match="timed out after 45s"):
+        client.generate_grounded_explanation("Prompt", {"candidate_id": "c_to", "source_metadata": []})
+    assert mock_post.call_count == 1
+    assert mock_post.call_args.kwargs["timeout"] == (10, 45)
 

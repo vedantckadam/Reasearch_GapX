@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback } from "react";
 import { useParams } from "next/navigation";
-import { fetchAPI } from "@/lib/api";
+import { fetchAPI, APIError } from "@/lib/api";
 
 type Evidence = {
   evidence_type: string;
@@ -96,28 +96,38 @@ function GapExplanationSection({
     try {
       const data = await fetchAPI<GroundedExplanation>(
         `/api/analysis/${analysisId}/gaps/${candidateId}/explain`,
-        { method: "POST" }
+        { method: "POST", timeoutMs: 120_000 }
       );
       setExplanation(data);
     } catch (err: unknown) {
+      const apiErr = err instanceof APIError ? err : null;
       const rawMsg = err instanceof Error ? err.message : String(err);
-      let detailMsg = rawMsg;
-      try {
-        const parsed = JSON.parse(rawMsg);
-        if (parsed.detail) {
-          detailMsg = typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail);
-        }
-      } catch {}
+      const detailMsg = apiErr?.detail || rawMsg;
 
-      if (rawMsg.includes("503") || detailMsg.includes("not configured") || detailMsg.includes("OPENROUTER_API_KEY")) {
+      if (apiErr?.kind === "network") {
+        setError(rawMsg);
+      } else if (
+        apiErr?.status === 503 ||
+        detailMsg.includes("not configured") ||
+        detailMsg.includes("OPENROUTER_API_KEY")
+      ) {
         setError(
           "AI Service Unconfigured: Set OPENROUTER_API_KEY in backend/.env to generate Nemotron explanations."
         );
-      } else if (rawMsg.includes("504") || detailMsg.includes("timed out") || detailMsg.includes("timeout")) {
+      } else if (
+        apiErr?.status === 504 ||
+        apiErr?.kind === "timeout" ||
+        detailMsg.toLowerCase().includes("timed out") ||
+        detailMsg.toLowerCase().includes("timeout")
+      ) {
         setError(
           "The AI provider timed out during evidence synthesis. Please retry in a moment."
         );
-      } else if (detailMsg.includes("authentication failed")) {
+      } else if (apiErr?.status === 429 || detailMsg.includes("429") || detailMsg.toLowerCase().includes("rate limit")) {
+        setError(
+          "AI provider rate limit exceeded (HTTP 429). Please wait a moment before retrying."
+        );
+      } else if (detailMsg.toLowerCase().includes("authentication failed")) {
         setError(
           "AI Provider Error: Authentication failed. Please verify your OPENROUTER_API_KEY in backend/.env."
         );

@@ -37,7 +37,11 @@ def test_is_key_configured():
     assert is_key_configured("sk-or-v1-testkey123456789") is True
     assert is_key_configured('"sk-or-v1-testkey123456789"') is True
 
-@patch.dict(os.environ, {"OPENROUTER_API_KEY": "your_openrouter_api_key_here", "LLM_PROVIDER": "openrouter"})
+@patch.dict(os.environ, {
+    "OPENROUTER_API_KEY": "your_openrouter_api_key_here",
+    "LLM_PROVIDER": "openrouter",
+    "OPENROUTER_MODEL": "nvidia/nemotron-3-ultra-550b-a55b:free",
+})
 def test_diagnostic_with_placeholder():
     diag = get_llm_diagnostic()
     assert diag["configured"] is False

@@ -28,7 +28,7 @@ OUTPUT SPECIFICATION & LENGTH CONSTRAINTS:
 - Output MUST be exactly ONE valid JSON object, starting with '{' and ending with '}'.
 - Do NOT wrap the JSON in markdown code blocks (do not use ```json or ```).
 - Do NOT include any introductory, explanatory, or concluding text outside the JSON object.
-- Keep each field concise (1 to 3 focused sentences per field) so the complete JSON fits within the token limit.
+- Keep each field concise (1 to 2 focused sentences, under 40 words per field) so the complete JSON fits comfortably within the output token limit.
 - If referencing paper titles or phrases inside JSON string values, use single quotes (e.g. 'Housing Justice'), NEVER unescaped double quotes.
 - Ensure all string values are on a single line or use \\n for line breaks, never raw unescaped newlines.
 

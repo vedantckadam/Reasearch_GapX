@@ -88,10 +88,14 @@ def main() -> int:
     start_time = time.time()
 
     try:
+        extra_kwargs = {}
+        if not (client.reasoning_enabled or client.reasoning_effort or client.reasoning_max_tokens):
+            extra_kwargs["reasoning"] = {"enabled": False}
         response = client.post_chat_completion(
             messages=test_messages,
             temperature=0.1,
             max_tokens=30,
+            **extra_kwargs,
         )
         elapsed_s = time.time() - start_time
 
